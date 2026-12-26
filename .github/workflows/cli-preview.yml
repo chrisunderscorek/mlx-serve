@@ -1,0 +1,36 @@
+name: Publish Apple Silicon CLI preview
+"on":
+  push:
+    branches: ['upload/chris-26.12.6-20261226.1']
+
+permissions: {}
+concurrency: cli-preview-chris-26.12.6-20261226.1
+jobs:
+  publish:
+    if: github.repository == 'chrisunderscorek/mlx-serve' && !github.event.deleted
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Fetch this public upload commit
+        shell: bash
+        run: |
+          git init -q
+          test "$(git ls-remote --exit-code https://github.com/chrisunderscorek/mlx-serve.git refs/tags/chris-26.12.6-20261226.1 | cut -f1)" = 1690298a660f308dc7c4262dea7f2389138863f6
+          git fetch --no-tags --depth=1 https://github.com/chrisunderscorek/mlx-serve.git "$GITHUB_SHA"
+          git checkout -q --detach "$GITHUB_SHA"
+      - name: Check the tested archive and release metadata
+        shell: bash
+        run: |
+          cat part-aa part-ab part-ac > mlx-serve-chris-26.12.6-chris.20261226.1-arm64.tar.gz
+          shasum -a 256 -c - <<'CHECKS'
+          e8e050c0777d9edb8c232c0a59a14ad612efc39950e9ce89d101352b0f9c9fd0  github-release/SHA256SUMS
+          ebdfbfa17aa15c6e8cc8c907d4f2dbc19eb9a1fad1a16cc5306e372ffe25c4fa  github-release/release-notes.md
+          CHECKS
+          sed 's|  mlx-serve-chris.rb$|  github-release/mlx-serve-chris.rb|' github-release/SHA256SUMS | shasum -a 256 -c -
+      - name: Publish the verified files as a pre-release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash publish-assets.sh
