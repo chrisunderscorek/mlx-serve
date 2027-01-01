@@ -1134,6 +1134,8 @@ pub const Peer = struct {
     failed: bool = false,
     /// Exchanges with the worker since the group formed (`/props` cluster).
     exchanges: u64 = 0,
+    dsv_steps: [max_ranks]u64 = @splat(0),
+    pending_tail: ?DsvReply = null,
     /// Tokens the worker's caches hold. Every forward must continue them or start over at 0.
     peer_pos: usize = 0,
     /// Rows mode: this Mac's time for one calibration pass (each worker's is its `Remote.calib_us`), and the bytes
@@ -1209,6 +1211,7 @@ pub const Peer = struct {
     fn breakPipeline(self: *Peer, rank: u32) void {
         self.failed = true;
         self.ready = false;
+        self.pending_tail = null;
         _ = recordLostRank(rank);
         endByBell(&self.link);
     }
@@ -1475,7 +1478,7 @@ pub fn propsJson(allocator: std.mem.Allocator) ![]u8 {
     const g = cluster().group orelse return allocator.dupe(u8, "");
     var mb: [64]u8 = undefined;
     return std.fmt.allocPrint(allocator, ",\"cluster\":{{\"mode\":\"{s}\",\"model\":{f},\"joined\":{},\"planned\":false,\"worker_ready\":false,\"worker_model\":\"{s}\",\"worker_gone\":{},\"size\":{d},\"missing_ranks\":\"{s}\",\"lost_rank\":{d}}}", .{
-        @tagName(g.mode),                                   std.json.fmt(std.fs.path.basename(g.model), .{}), cluster().joined.load(.acquire), workerCopyName(), worker_gone.load(.acquire), g.size,
+        @tagName(g.mode),                                               std.json.fmt(std.fs.path.basename(g.model), .{}), cluster().joined.load(.acquire), workerCopyName(), worker_gone.load(.acquire), g.size,
         missingRanks(cluster().bells_seen.load(.acquire), g.size, &mb), cluster().lost_rank.load(.acquire),
     });
 }
@@ -1519,9 +1522,9 @@ fn clusterJson(allocator: std.mem.Allocator, p: *const Peer) ![]u8 {
     const w = p.worker();
     const w1 = workerSpan(p, 1);
     return std.fmt.allocPrint(allocator, ",\"cluster\":{{\"mode\":\"{s}\",\"model\":{f},\"joined\":{},\"planned\":{},\"worker_ready\":{},\"layers\":{d},\"here\":[{d},{d}],\"worker\":[{d},{d}],\"expert_shards\":{d},\"worker_free_mib\":{d},\"worker_total_mib\":{d},\"exchanges\":{d},\"worker_name\":{f},\"worker_speed\":{d:.2},\"link_gbps\":{d:.1},\"last_job\":{f},\"split_rows\":[{d},{d}],\"worker_model\":\"{s}\",\"worker_gone\":{},\"size\":{d},\"lost_rank\":{d},\"workers\":[{s}]}}", .{
-        @tagName(p.mode),           std.json.fmt(std.fs.path.basename(p.model), .{}),                     cluster().joined.load(.acquire),  p.planned,               p.ready,              sp.total,                  sp.start,                          sp.end,
-        w1.start,                   w1.end,                                                               if (p.shard) |sh| sh.size else 0, w.hello.avail_mib,       w.hello.total_mib,    p.exchanges,               std.json.fmt(p.workerName(), .{}), speed,
-        p.link_bytes_per_us / 1000, std.json.fmt(cluster().last_job_buf[0..cluster().last_job_len], .{}), cluster().last_split[0],          cluster().last_split[1], workerCopyName(),     worker_gone.load(.acquire), p.link.size,                       cluster().lost_rank.load(.acquire),
+        @tagName(p.mode),           std.json.fmt(std.fs.path.basename(p.model), .{}),                     cluster().joined.load(.acquire),  p.planned,               p.ready,           sp.total,                   sp.start,                          sp.end,
+        w1.start,                   w1.end,                                                               if (p.shard) |sh| sh.size else 0, w.hello.avail_mib,       w.hello.total_mib, p.exchanges,                std.json.fmt(p.workerName(), .{}), speed,
+        p.link_bytes_per_us / 1000, std.json.fmt(cluster().last_job_buf[0..cluster().last_job_len], .{}), cluster().last_split[0],          cluster().last_split[1], workerCopyName(),  worker_gone.load(.acquire), p.link.size,                       cluster().lost_rank.load(.acquire),
         workers.written(),
     });
 }
@@ -1593,6 +1596,10 @@ pub fn release() void {
     const p = peer() orelse return;
     p.selected = 0;
     if (!p.ready) return;
+    drainDsvTail() catch |err| {
+        log.err("[dist] finishing tail before release: {t}\n", .{err});
+        return;
+    };
     // Cleared first, and kept cleared past a worker the release missed: the ranks it did reach wait for a plan, and a
     // control message sent as if the model were still loaded would meet that plan's magic word.
     p.planned = false;
@@ -2063,12 +2070,14 @@ fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8
 /// DeepSeek-V4.1 tensor: what rank 0 tells every worker, its choices for the group as its own load makes them.
 fn dsv41TensorPlan(config: *const model_mod.ModelConfig, stages: bool) !Plan {
     const n = config.num_hidden_layers;
-    return .{ .mode = .tensor, .span = .{ .start = 0, .end = n, .total = n }, .hidden = @intCast(config.hidden_size), .experts = @intCast(config.num_experts), .stages = stages, .sum = @intFromEnum(try dsv41_mod.tpSumWanted()), .head8 = dsv41_mod.head8Wanted(), .moe_rows = @intCast(dsv41_mod.tpMoeRowsWanted()) };
+    return .{ .mode = .tensor, .span = .{ .start = 0, .end = n, .total = n }, .hidden = @intCast(config.hidden_size), .experts = @intCast(config.num_experts), .stages = stages, .sum = @backingInt(try dsv41_mod.tpSumWanted()), .head8 = dsv41_mod.head8Wanted(), .moe_rows = @intCast(dsv41_mod.tpMoeRowsWanted()) };
 }
 
 /// Each pipeline worker takes a contiguous range proportional to its free memory.
 /// A cut may not separate layers that share state. Engram layers stay on the host.
 fn planDsv41(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8) !void {
+    self.dsv_steps = @splat(0);
+    dsv41_mod.clusterHooks().prefill_tail = null;
     const n = config.num_hidden_layers;
     switch (self.mode) {
         .pipeline => {},
@@ -2111,6 +2120,10 @@ fn planDsv41(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []con
         self.planned = true;
         dsv41_mod.clusterHooks().pair_exchange = dsv41Exchange(1);
         dsv41_mod.clusterHooks().second_exchange = dsv41Exchange(2);
+        if (self.link.second_pair != null and self.spans[2].end == n and env.on(.DSV41_OVERLAP)) {
+            dsv41_mod.clusterHooks().prefill_tail = .{ .submit = submitDsvTail, .drain = drainDsvTail };
+        }
+        log.info("[dist] two-worker prefill: {s}\n", .{if (dsv41_mod.clusterHooks().prefill_tail != null) "overlap enabled" else "serial"});
         return;
     }
     const r = dsv41_mod.pairRange(config, mine, @intCast(self.worker().hello.avail_mib)) orelse return error.DistSplitOffInterval;
@@ -2329,7 +2342,7 @@ fn dsv41TpLoad(id: u64, ids: []const u32, tensors: []const mlx.mlx_array) anyerr
 fn dsv41TpSnap(op: dsv41_mod.SnapOp, a: u64, b: u64) void {
     const self = peer() orelse return;
     if (!self.ready) return;
-    sendAll(&self.link, .{ OP_DSV41_TP_SNAP, @intFromEnum(op), @intCast(a & 0x7fffffff), @intCast(a >> 31), @intCast(b & 0x7fffffff), @intCast(b >> 31), 0, 0 });
+    sendAll(&self.link, .{ OP_DSV41_TP_SNAP, @backingInt(op), @intCast(a & 0x7fffffff), @intCast(a >> 31), @intCast(b & 0x7fffffff), @intCast(b >> 31), 0, 0 });
 }
 
 /// A tensor step's header: its rows, position, flags, the state it advances and, for one row, the id itself.
@@ -2443,14 +2456,29 @@ fn dsv41Exchange(comptime rank: u32) dsv41_mod.PairExchange {
     }.step;
 }
 
+/// Only the layout survives the sender's scope. Posting a lazy receive here would
+/// block the next step on the shared CPU stream, even on independent links.
+const DsvReply = struct {
+    shape: [3]c_int,
+    x_type: mlx.mlx_dtype,
+    pre_type: mlx.mlx_dtype,
+};
+
 fn dsv41ExchangeRank(worker_rank: u32, x: mlx.mlx_array, pre: mlx.mlx_array, p0: usize, snap: bool, verify: bool) anyerror![2]mlx.mlx_array {
     const self = peer() orelse return error.DistWorkerNotJoined;
+    // With two workers the latest time on the control sockets may belong to the other rank.
+    const t0 = if (self.link.size == 2) io_util.nowUsMonotonic(cluster().group.?.io) else 0;
+    const reply = try sendDsvStep(self, worker_rank, x, pre, p0, snap, verify);
+    const out = try receiveDsvPair(self, worker_rank, &reply.shape, reply.x_type, reply.pre_type, queuedRecv);
+    if (self.link.size == 2) noteRoundTrip(io_util.nowUsMonotonic(cluster().group.?.io) - t0);
+    return out;
+}
+
+fn sendDsvStep(self: *Peer, worker_rank: u32, x: mlx.mlx_array, pre: mlx.mlx_array, p0: usize, snap: bool, verify: bool) !DsvReply {
     if (worker_gone.load(.acquire)) return error.DistWorkerLeft;
     if (!self.ready) try self.awaitReady();
+    if (worker_rank == 2 and self.pending_tail != null) return error.DistTailPending;
     const xs = mlx.getShape(x);
-    const t0 = io_util.nowUsMonotonic(cluster().group.?.io);
-    // With two workers the latest time on the control sockets may belong to the other rank.
-    defer if (self.link.size == 2) noteRoundTrip(io_util.nowUsMonotonic(cluster().group.?.io) - t0);
     const flags = @as(i32, @intFromBool(snap)) | @as(i32, @intFromBool(verify)) << 1;
     const hdr: Msg = .{ OP_DSV41, xs[0], @intCast(p0 & 0x7fffffff), @intCast(p0 >> 31), flags, xs[1], @backingInt(mlx.mlx_array_dtype(x)), @backingInt(mlx.mlx_array_dtype(pre)) };
     self.sendOrdered(worker_rank, hdr, &.{ x, pre }) catch |err| {
@@ -2458,7 +2486,32 @@ fn dsv41ExchangeRank(worker_rank: u32, x: mlx.mlx_array, pre: mlx.mlx_array, p0:
         return err;
     };
     self.exchanges += 1;
-    return receiveDsvPair(self, worker_rank, xs, mlx.mlx_array_dtype(x), mlx.mlx_array_dtype(pre), queuedRecv);
+    self.dsv_steps[worker_rank] += 1;
+    if (self.pending_tail != null) log.info("[dist] overlap: rank 1 step {d} at {d} before rank 2 reply {d}\n", .{ self.dsv_steps[1], p0, self.dsv_steps[2] });
+    return .{ .shape = xs[0..3].*, .x_type = mlx.mlx_array_dtype(x), .pre_type = mlx.mlx_array_dtype(pre) };
+}
+
+fn submitDsvTail(x: mlx.mlx_array, pre: mlx.mlx_array, p0: usize) !void {
+    const p = peer() orelse return error.DistWorkerNotJoined;
+    p.pending_tail = try sendDsvStep(p, 2, x, pre, p0, false, false);
+    log.info("[dist] rank 2 step {d}: deferred prefill reply at {d}\n", .{ p.dsv_steps[2], p0 });
+}
+
+pub fn drainDsvTail() !void {
+    const p = peer() orelse return;
+    return drainDsvTailWith(p, queuedRecv);
+}
+
+fn drainDsvTailWith(p: *Peer, comptime recv: anytype) !void {
+    const reply = p.pending_tail orelse return;
+    // Take ownership before the first receive. Cleanup must never retry a partial pair.
+    p.pending_tail = null;
+    if (worker_gone.load(.acquire)) {
+        p.breakPipeline(2);
+        return error.DistWorkerLeft;
+    }
+    const out = try receiveDsvPair(p, 2, &reply.shape, reply.x_type, reply.pre_type, recv);
+    for (out) |o| _ = mlx.mlx_array_free(o);
 }
 
 fn receiveDsvPair(self: *Peer, rank: u32, shape: []const c_int, x_type: mlx.mlx_dtype, pre_type: mlx.mlx_dtype, comptime recv: anytype) ![2]mlx.mlx_array {
@@ -2484,7 +2537,7 @@ fn noteRoundTrip(us: i64) void {
 
 /// What a worker loads DeepSeek-V4.1 with: its part (`config`), and rank 0's choices for the group from its plan.
 fn dsv41WorkerOpts(config: *const model_mod.ModelConfig, pl: Plan, dir: []const u8) dsv41_mod.InitOpts {
-    return .{ .pair = config.dist_dsv41, .tp = config.dist_shard, .dspark = pl.stages, .draft_shard = pl.stages, .tp_sum = @enumFromInt(pl.sum), .head_8bit = pl.head8, .tp_moe_rows = pl.moe_rows, .pack_dir = if (pl.mode == .tensor) dir else null };
+    return .{ .pair = config.dist_dsv41, .tp = config.dist_shard, .dspark = pl.stages, .draft_shard = pl.stages, .tp_sum = @fromBackingInt(@intCast(pl.sum)), .head_8bit = pl.head8, .tp_moe_rows = pl.moe_rows, .pack_dir = if (pl.mode == .tensor) dir else null };
 }
 
 /// Worker, DeepSeek-V4.1: its run of layers (`pl.span`) and one step per OP_DSV41, or the whole model on its half of
@@ -5146,6 +5199,102 @@ test "dist N-rank: a partial DeepSeek reply prevents reuse of either pipeline wo
     try std.testing.expectEqual(@as(?u32, 2), recordLostRank(1));
     try std.testing.expect(p.failed and !p.ready);
     try std.testing.expectError(error.DistWorkerLoadFailed, p.awaitReady());
+}
+
+test "dist: a single worker lost after send still enters the receive watched by the pair" {
+    const gone = worker_gone.swap(true, .acq_rel);
+    defer worker_gone.store(gone, .release);
+    defer cluster().lost_rank.store(0, .release);
+    const Transport = struct {
+        fn recv(_: *const Link, _: []const c_int, _: mlx.mlx_dtype, _: u32) !mlx.mlx_array {
+            return error.ReceiveStarted;
+        }
+    };
+    var p: Peer = .{
+        .link = .{ .group = undefined, .rank = 0, .size = 2 },
+        .mode = .pipeline,
+        .model = "V41",
+        .split = null,
+    };
+    try std.testing.expectError(error.ReceiveStarted, receiveDsvPair(&p, 1, &.{ 8, 4, 32 }, .bfloat16, .float32, Transport.recv));
+}
+
+test "dist N-rank: a broken first link invalidates the outstanding second reply" {
+    defer cluster().lost_rank.store(0, .release);
+    var p: Peer = .{
+        .link = .{ .group = undefined, .rank = 0, .size = 3 },
+        .mode = .pipeline,
+        .model = "V41",
+        .split = null,
+        .ready = true,
+        .pending_tail = .{ .shape = .{ 1024, 4, 5120 }, .x_type = .bfloat16, .pre_type = .float32 },
+    };
+    p.breakPipeline(1);
+    try std.testing.expect(p.pending_tail == null);
+    try std.testing.expectEqual(@as(?u32, 1), recordLostRank(2));
+}
+
+test "dist N-rank: a deferred reply is drained once even if the second tensor fails" {
+    const Transport = struct {
+        var calls: usize = 0;
+        var fail_second: bool = false;
+
+        fn recv(_: *const Link, shape: []const c_int, _: mlx.mlx_dtype, rank: u32) !mlx.mlx_array {
+            calls += 1;
+            try std.testing.expectEqual(@as(u32, 2), rank);
+            if (calls > 2) return error.UnexpectedReceive;
+            try std.testing.expectEqual(@as(usize, if (calls == 1) 3 else 2), shape.len);
+            if (fail_second and calls == 2) return error.SecondTensorLost;
+            return mlx.mlx_array_new();
+        }
+    };
+    const gone = worker_gone.swap(false, .acq_rel);
+    defer worker_gone.store(gone, .release);
+    const lost = cluster().lost_rank.swap(0, .acq_rel);
+    defer cluster().lost_rank.store(lost, .release);
+    for ([_]bool{ false, true }) |fail| {
+        var p: Peer = .{
+            .link = .{ .group = undefined, .rank = 0, .size = 3 },
+            .mode = .pipeline,
+            .model = "V41",
+            .split = null,
+            .planned = true,
+            .ready = true,
+            .pending_tail = .{ .shape = .{ 1024, 4, 5120 }, .x_type = .bfloat16, .pre_type = .float32 },
+        };
+        Transport.calls = 0;
+        Transport.fail_second = fail;
+        const result = drainDsvTailWith(&p, Transport.recv);
+        if (fail) try std.testing.expectError(error.SecondTensorLost, result) else try result;
+        // Slot release and shutdown can both try to collect the same reply.
+        try drainDsvTailWith(&p, Transport.recv);
+        try std.testing.expectEqual(@as(usize, 2), Transport.calls);
+        try std.testing.expect(p.pending_tail == null);
+        try std.testing.expect(p.failed == fail and p.ready != fail);
+        if (fail) {
+            try std.testing.expectEqual(@as(?u32, 2), recordLostRank(1));
+            for ([_]u32{ 1, 2 }) |rank| {
+                try std.testing.expectError(error.DistWorkerLoadFailed, sendDsvStep(&p, rank, undefined, undefined, 1024, false, false));
+            }
+        }
+    }
+}
+
+test "dist N-rank: a lost tail never posts a receive or retries it at shutdown" {
+    const saved = cluster().peer_slot;
+    defer cluster().peer_slot = saved;
+    const gone = worker_gone.swap(true, .acq_rel);
+    defer worker_gone.store(gone, .release);
+    defer cluster().lost_rank.store(0, .release);
+    cluster().peer_slot = .{
+        .link = .{ .group = undefined, .rank = 0, .size = 3 },
+        .mode = .pipeline,
+        .model = "V41",
+        .split = null,
+        .pending_tail = .{ .shape = .{ 1024, 4, 5120 }, .x_type = .bfloat16, .pre_type = .float32 },
+    };
+    try std.testing.expectError(error.DistWorkerLeft, drainDsvTail());
+    try drainDsvTail();
 }
 
 test "dist N-rank: in the host watcher a partial step time cannot hide another worker leaving" {

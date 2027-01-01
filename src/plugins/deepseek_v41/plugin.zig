@@ -146,6 +146,8 @@ fn keepIdle(m: *Model, k: Kept) void {
 /// readied), else starts with none: its prompt at position 0 builds one. Slot 0 parks a live state only for aux.
 fn activate(m: *Model, slot: u32) !void {
     if (slot == m.owner) return;
+    // Finish the old owner's transfer before moving either slot's cache.
+    try dsv41.drainPrefill(m.mdl);
     if (slot == 0) {
         if (auxEnabled(m)) try park(m);
         return;
@@ -168,6 +170,8 @@ fn activate(m: *Model, slot: u32) !void {
 
 fn releaseSlot(mp: *anyopaque, slot: u32) callconv(.c) void {
     const m: *Model = @ptrCast(@alignCast(mp));
+    // A cancelled prefill has no final logits call to collect the outstanding reply.
+    if (slot == m.owner) dsv41.drainPrefill(m.mdl) catch |err| std.log.err("deepseek_v41: finishing prefill: {t}", .{err});
     if (!auxEnabled(mp)) {
         if (slot == m.owner) {
             m.owner = 0;
@@ -191,7 +195,10 @@ fn releaseSlot(mp: *anyopaque, slot: u32) callconv(.c) void {
 
 fn activateSlot(mp: *anyopaque, slot: u32) callconv(.c) Verdict {
     const m: *Model = @ptrCast(@alignCast(mp));
-    activate(m, slot) catch return Verdict.refuse(.failed, "deepseek_v41: out of memory parking a slot's state");
+    activate(m, slot) catch |err| return switch (err) {
+        error.OutOfMemory => Verdict.refuse(.failed, "deepseek_v41: out of memory parking a slot's state"),
+        else => Verdict.named(.failed, @errorName(err)),
+    };
     return .ok;
 }
 
@@ -555,7 +562,10 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
     if (f.slots.len > 1 or f.rows == 0) return Verdict.refuse(.unsupported, "deepseek_v41: one slot's rows at a time");
     var spec: ?ablation.Spec = null;
     if (slotAblation(m, f, 0, &spec)) |refused| return refused;
-    if (f.slots.len == 1) activate(m, f.slots.slice()[0]) catch return Verdict.refuse(.failed, "deepseek_v41: out of memory parking a slot's state");
+    if (f.slots.len == 1) {
+        const activated = activateSlot(m, f.slots.slice()[0]);
+        if (!activated.isOk()) return activated;
+    }
     const in = v4plugin.Ids.of(f) catch return Verdict.refuse(.failed, "deepseek_v41: the token ids do not read back");
     defer in.deinit();
     const pos: usize = if (f.positions.len > 0) f.positions.slice()[0] else 0;
@@ -1201,6 +1211,27 @@ test "deepseek_v41 tap: a diag value that names no directory is off, not a direc
     try std.testing.expectEqualStrings("/tmp/tap", tapDir("/tmp/tap").?);
     try std.testing.expectEqualStrings("0/tap", tapDir("0/tap").?);
     try std.testing.expectEqualStrings("1/tap", tapDir("1/tap").?);
+}
+
+test "dsv41 pipeline: switching slots preserves a failed worker's error and the original owner" {
+    const old = dsv41.clusterHooks().prefill_tail;
+    defer dsv41.clusterHooks().prefill_tail = old;
+    dsv41.clusterHooks().prefill_tail = .{ .submit = undefined, .drain = struct {
+        fn drain() anyerror!void {
+            return error.DistWorkerLeft;
+        }
+    }.drain };
+    var mdl: dsv41.Dsv41Model = undefined;
+    mdl.pair = .{ .lo = 1, .hi = 3, .worker = false, .second = .{ 4, 8 } };
+    mdl.dec_state = .{ .gpa = std.testing.allocator, .layers = &.{} };
+    var m: Model = undefined;
+    m.mdl = &mdl;
+    m.owner = 1;
+    m.parked = .empty;
+    const result = activateSlot(&m, 2);
+    try std.testing.expectEqual(.failed, result.code);
+    try std.testing.expectEqualStrings("DistWorkerLeft", result.why.slice());
+    try std.testing.expectEqual(@as(u32, 1), m.owner);
 }
 
 test "deepseek_v41 probe: paired final site n_layers is remote when pair ends at n_layers" {

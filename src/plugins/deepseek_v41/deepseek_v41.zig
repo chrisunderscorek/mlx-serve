@@ -1973,6 +1973,17 @@ pub const Pair = struct {
 /// Process-wide under `-Dunits` (sdk/util/shared.zig): one copy in the host.
 pub const PairExchange = *const fn (x: A, pre: A, p0: usize, snap: bool, verify: bool) anyerror![2]A;
 
+/// The inference thread owes at most one reply. Drain it before the next tail, even when a prompt ends early.
+pub const PrefillTail = struct {
+    submit: *const fn (x: A, pre: A, p0: usize) anyerror!void,
+    drain: *const fn () anyerror!void,
+};
+
+pub fn drainPrefill(m: *const Dsv41Model) !void {
+    const p = m.pair orelse return;
+    if (p.second != null) if (clusterHooks().prefill_tail) |tail| try tail.drain();
+}
+
 const ClusterHooksState = struct {
     /// Host: hands one step's stream `[L, hc, dim]` and mix `[L, hc]` to the worker at `Pair.lo` and
     /// returns both as they stand after `Pair.hi` (caller frees); `snap`: the host snapshots when
@@ -1980,6 +1991,7 @@ const ClusterHooksState = struct {
     /// the same rollback anchors. Set by distributed.zig.
     pair_exchange: ?PairExchange = null,
     second_exchange: ?PairExchange = null,
+    prefill_tail: ?PrefillTail = null,
     /// Tensor parallel: every rank's partial `x` summed, lazily (caller frees). Set by distributed.zig on every rank.
     tp_sum: ?*const fn (x: A) anyerror!A = null,
     /// Tensor parallel: every rank's `x` stacked on axis 0 in rank order, lazily (caller frees); the shapes match. Set
@@ -5435,7 +5447,8 @@ pub const ENGRAM_ABL_INS = [_][*:0]const u8{ "x", "kv", "qk", "cst", "dir", "str
 /// compressor runs, so the global rows and index keys stay as they are (`rewind`).
 /// `encode`: no logits. A prompt chunk the same call continues with one that replays (`extendCold`): the encoder's
 /// layers and the decoder's global rows, without the decoder's replay, whose windows the next chunk never reads.
-pub const Want = enum { last, all, replay, encode };
+/// `pipeline`: full KV updates, with the final worker's unused reply collected on the next block.
+pub const Want = enum { last, all, replay, encode, pipeline };
 
 /// One block over one span: the staggered hyper-connections around
 /// attention and the MoE. Returns the new stream; `pre` becomes the FFN's
@@ -5947,6 +5960,7 @@ pub fn spliceImages(sc: *Scope, m: *const Dsv41Model, emb: A, id_arr: A, ids: []
 /// Under `tp` a decode token still on the GPU steps every rank without a round trip when the other ranks can follow
 /// (`tpPipeStep`); otherwise rank 0 reads it back and sends it with the step, as a host id goes.
 fn extendIds(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: Ids, want: Want, vision: ?VisionRows) !A {
+    errdefer drainPrefill(m) catch |err| std.log.err("deepseek_v41: draining failed prefill: {t}", .{err});
     if (want == .encode and (m.ced_split == null or m.pair != null or m.tp != null or st.verify != null)) return error.Dsv41EncodeUnsupported;
     // The pass runs under its state's ablation (`abl.ablate`), the caller's put back at its exit.
     const ablation_was = m.ablation;
@@ -6176,6 +6190,22 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
         from = p.hi;
         if (p.second) |r| {
             try runLayers(m, gpa, st, &sp, held, from, r[0]);
+            // The previous tail uses a separate cable. Let the next prefix and middle run before waiting for it.
+            try drainPrefill(m);
+            if (want == .pipeline) {
+                var sc = Scope.init(gpa, m.s);
+                defer sc.deinit();
+                const tail_x = try sc.concat(sp.xs, 0);
+                const tail_pre = try sc.concat(sp.pres, 0);
+                var ev: std.ArrayList(A) = .empty;
+                defer ev.deinit(gpa);
+                for (st.layers) |*ls| try appendLayerState(gpa, &ev, ls);
+                try asyncEvalAll(ev.items);
+                // Once the worker advances its KV cache, the host must commit its position too.
+                try clusterHooks().prefill_tail.?.submit(tail_x, tail_pre, p0);
+                st.n = p0 + L;
+                return none;
+            }
             try exchange(m, gpa, &sp, 2, p0, snap, verify);
             from = r[1];
         }
@@ -7356,6 +7386,7 @@ pub fn prefill(m: *Dsv41Model, gpa: std.mem.Allocator, ids: []const u32, vision:
 
 /// A fresh request's empty state.
 pub fn reset(m: *Dsv41Model, gpa: std.mem.Allocator) !void {
+    try drainPrefill(m);
     var fresh = try initState(m, gpa);
     if (m.dec_state) |*st| {
         fresh.snap_at = st.snap_at;
@@ -7782,6 +7813,7 @@ fn ref(x: A) A {
 /// prefix of `prompt` and returns its length (0: a cold prompt). A restore
 /// always leaves a token to forward.
 pub fn resumePrompt(m: *Dsv41Model, prompt: []const u32, vision_rows: ?A) !usize {
+    try drainPrefill(m);
     const n = try restore(m, prompt, vision_rows);
     if (n == 0) try reset(m, m.gpa);
     try armPrompt(m, prompt, vision_rows, true);
@@ -7968,13 +8000,20 @@ fn canEncodeChunk(m: *const Dsv41Model, st: *const State, ids: []const u32, visi
 
 /// Non-final prompt chunk when the caller needs no logits: skips decoder layers `[ced_split..n_layers)` and head
 /// via `Want.encode` whenever all safety invariants hold (preserving `extendCold`'s `leadRows` split on cold chunks
-/// with Engram so SSD read-ahead still overlaps chunk 0), falling back to `extendResumable` otherwise.
+/// with Engram so SSD read-ahead still overlaps chunk 0). A pipeline can defer the last worker's reply when
+/// no layer or head here consumes it. Snapshot boundaries still go through `extendResumable`.
 pub fn extendEncodeResumable(m: *Dsv41Model, gpa: std.mem.Allocator, ids: []const u32, vision: ?VisionRows, rem_hint: ?usize) !A {
     try snapshotIfDue(m);
     const st = &m.dec_state.?;
     if (canEncodeChunk(m, st, ids, vision, rem_hint)) {
         return extendCold(m, gpa, st, ids, .encode, vision);
     }
+    if (m.pair) |p| if (p.second) |r| {
+        if (clusterHooks().prefill_tail != null and r[1] == m.n_layers and m.n_mtp == 0 and
+            vision == null and m.trace == null and m.stream_tap == null and st.verify == null and
+            ids.len > 1 and (st.snap_at == null or st.snap_at.? > st.n + ids.len))
+            return extendIds(m, gpa, st, .{ .host = ids }, .pipeline, null);
+    };
     return extendResumable(m, gpa, ids, vision);
 }
 
@@ -13038,14 +13077,18 @@ test "dsv41 tensor parallel: rank 0 arms a state's workers once per ablation and
 }
 
 test "dsv41 pair: a host and a worker split at a valid cut give the unsplit model's logits, resume included (DSV41_TINY)" {
-    try checkPipelineLogits(false);
+    try checkPipelineLogits(false, false);
 }
 
 test "dsv41 pipeline: two workers separated by host Engram layers reproduce logits after resume (DSV41_TINY)" {
-    try checkPipelineLogits(true);
+    try checkPipelineLogits(true, false);
 }
 
-fn checkPipelineLogits(two_workers: bool) !void {
+test "dsv41 pipeline: the next block reaches worker one before the previous tail returns (DSV41_TINY)" {
+    try checkPipelineLogits(true, true);
+}
+
+fn checkPipelineLogits(two_workers: bool, overlap: bool) !void {
     const root = std.mem.span(std.c.getenv("DSV41_TINY") orelse return error.SkipZigTest);
     const gpa = testing.allocator;
     var t = try Tiny.open(root, "repack", "fixture.safetensors");
@@ -13074,43 +13117,111 @@ fn checkPipelineLogits(two_workers: bool) !void {
     const Xchg = struct {
         var w: *Dsv41Model = undefined;
         var last: *Dsv41Model = undefined;
+        var pending: [2]A = .{ none, none };
+        var position: usize = 0;
+        var ahead: usize = 0;
+
+        // Delay the last worker until the host actually asks for its reply.
+        fn submit(x: A, pre: A, p0: usize) anyerror!void {
+            try testing.expect(pending[0].ctx == null);
+            position = p0;
+            hold(&pending[0], x);
+            hold(&pending[1], pre);
+        }
+        fn drain() anyerror!void {
+            if (pending[0].ctx == null) return;
+            defer for (&pending) |*a| hold(a, none);
+            const rows = try second(pending[0], pending[1], position, false, false);
+            for (rows) |a| _ = mlx.mlx_array_free(a);
+        }
         fn second(x: A, pre: A, p0: usize, snap: bool, verify: bool) anyerror![2]A {
             return workerStep(last, testing.allocator, x, pre, p0, snap, verify);
         }
         fn call(x: A, pre: A, p0: usize, snap: bool, verify: bool) anyerror![2]A {
+            if (pending[0].ctx != null) {
+                try testing.expectEqual(position + dim(pending[0], 0), p0);
+                ahead += 1;
+            }
             return workerStep(w, testing.allocator, x, pre, p0, snap, verify);
         }
     };
     Xchg.w = first orelse worker;
     Xchg.last = worker;
-    if (first) |w| w.span = 4;
+    Xchg.ahead = 0;
+    const old_tail = clusterHooks().prefill_tail;
+    clusterHooks().prefill_tail = null;
+    defer clusterHooks().prefill_tail = old_tail;
+    defer for (&Xchg.pending) |*v| hold(v, none);
     clusterHooks().second_exchange = if (two_workers) &Xchg.second else null;
     defer clusterHooks().second_exchange = null;
     clusterHooks().pair_exchange = &Xchg.call;
     defer clusterHooks().pair_exchange = null;
-    // Several spans per chunk on both sides.
-    for ([_]*Dsv41Model{ t.m, host, worker }) |m| m.span = 4;
-
     const a = try t.ids();
     defer gpa.free(a);
+    // Several spans per chunk on both sides, including for long fixtures.
+    const span: usize = if (a.len >= 1024) 128 else 4;
+    for ([_]*Dsv41Model{ t.m, host, worker }) |m| m.span = span;
+    if (first) |w| w.span = span;
     const b = try gpa.alloc(u32, a.len + 6);
     defer gpa.free(b);
     @memcpy(b[0..a.len], a);
     @memcpy(b[a.len..], &[_]u32{ 5, 9, 2, 7, 3, 11 });
     // Turn 1 (prefill + three decode steps), then turn 2 resumed from the snapshot.
-    var got: [2][]f32 = undefined;
-    for ([_]*Dsv41Model{ t.m, host }, 0..) |m, which| {
+    // A paired model always runs every layer. Keep the whole-model reference on that same path for long prompts.
+    t.m.ced_split = null;
+    const runs = [_]*Dsv41Model{ t.m, host, host };
+    const run_count: usize = if (overlap) 3 else 2;
+    var got: [3][]f32 = undefined;
+    var saved: usize = 0;
+    defer for (got[0..saved]) |g| gpa.free(g);
+    var first_logits: ?[]f32 = null;
+    defer if (first_logits) |v| gpa.free(v);
+    for (runs[0..run_count], 0..) |m, which| {
+        if (which == 2) {
+            try reset(host, gpa);
+            clusterHooks().prefill_tail = .{ .submit = Xchg.submit, .drain = Xchg.drain };
+        }
         _ = try resumePrompt(m, a, null);
-        _ = mlx.mlx_array_free(try prefill(m, gpa, a, null));
+        if (overlap) {
+            const cut = @min(1024, a.len / 3);
+            try testing.expect(cut > 1);
+            var at: usize = 0;
+            while (at + cut < a.len - 1) : (at += cut) {
+                const out = try extendEncodeResumable(m, gpa, a[at..][0..cut], null, null);
+                if (out.ctx != null) _ = mlx.mlx_array_free(out);
+            }
+            const logits = try extendResumable(m, gpa, a[at..], null);
+            defer _ = mlx.mlx_array_free(logits);
+            try testing.expect(Xchg.pending[0].ctx == null);
+            try testing.expectEqual(if (which == 2) at / cut else 0, Xchg.ahead);
+            const rows = try hostF32(logits);
+            if (first_logits) |ref_rows| {
+                errdefer gpa.free(rows);
+                try expectRowsClose(if (which == 2) "overlap vs serial first token" else "serial vs whole first token", rows, ref_rows, t.cfg.vocab_size);
+                gpa.free(ref_rows);
+            }
+            first_logits = rows;
+        } else _ = mlx.mlx_array_free(try prefill(m, gpa, a, null));
         for ([_]u32{ 5, 9, 13 }) |tok| _ = mlx.mlx_array_free(try extendResumable(m, gpa, &.{tok}, null));
         const n = try resumePrompt(m, b, null);
         try testing.expectEqual(a.len - 1, n);
         const l = try extendResumable(m, gpa, b[n..], null);
         defer _ = mlx.mlx_array_free(l);
         got[which] = try hostF32(l);
+        saved += 1;
     }
-    defer for (got) |g| gpa.free(g);
     try expectRowsClose("pair vs whole", got[1], got[0], t.cfg.vocab_size);
+    if (overlap) {
+        try expectRowsClose("overlap vs serial after resume", got[2], got[1], t.cfg.vocab_size);
+        // Cancellation before the second block must leave a clean wire for the next request.
+        try reset(host, gpa);
+        _ = try extendEncodeResumable(host, gpa, a[0..4], null, null);
+        try testing.expect(Xchg.pending[0].ctx != null);
+        try reset(host, gpa);
+        try testing.expect(Xchg.pending[0].ctx == null);
+        _ = mlx.mlx_array_free(try extendResumable(host, gpa, a[0..3], null));
+        try testing.expectEqual(@as(usize, 3), worker.dec_state.?.n);
+    }
 }
 
 test "dsv41 tensor parallel: two ranks sum a bf16 part as it is, a wider part at decode width wider" {

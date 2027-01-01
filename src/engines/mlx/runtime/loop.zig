@@ -65,6 +65,8 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
     const sch = ctx.scheduler;
     const params = ctx.params;
     defer sch.inference_done.store(true, .release);
+    // Shutdown can interrupt prefill between blocks. Finish the last receive here before sending stop after join.
+    defer @import("../cluster/distributed.zig").drainDsvTail() catch |err| log.err("[dist] finishing tail before stop: {t}\n", .{err});
     // Covers shutdown and startup-load failure.
     defer sleep_inhibit.release();
     defer keep_awake.park(sch.io);
